@@ -1,0 +1,8 @@
+# 依赖
+PyMuPDF>=1.23
+rapidocr-onnxruntime>=1.4
+
+# 必须锁版本：opencv-python 5.x 会把 numpy 拉到 2.x，
+# 导致 pandas / pyarrow 等按 numpy 1.x 编译的包直接导入失败。
+opencv-python<5
+numpy<2
