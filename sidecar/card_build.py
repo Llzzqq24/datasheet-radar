@@ -26,6 +26,94 @@ SECTIONS = {
 
 NUM = re.compile(r"[-–—~+]?\d+(?:\.\d+)?")
 GOTCHA_HINT = re.compile(r"(注意|必须|不得超过|不能|否则|会进入|将导致|小于|大于|禁止|only if|must not|do not exceed)")
+ASCII_END = re.compile(r"[A-Za-z0-9]$")
+ASCII_START = re.compile(r"^[A-Za-z0-9]")
+PIN_TEXT = re.compile(
+    r"^([A-Z][A-Z0-9_#/\-]{1,14})\s*[（(]\s*(?:PIN|Pin|pin)?\s*(\d{1,2})\s*[)）]\s*[:：]?\s*(.{4,})$")
+
+
+def _merge_wrapped(lines: list[str]) -> str:
+    """把 PDF 里被折行的同一段落重新拼成一行。
+
+    中文按原样拼接，英文词之间补一个空格。
+    """
+    out = ""
+    for raw in lines:
+        ln = raw.strip()
+        if not ln:
+            continue
+        if not out:
+            out = ln
+        elif ASCII_END.search(out) and ASCII_START.match(ln):
+            out += " " + ln
+        else:
+            out += ln
+    return out
+
+
+HEADINGS = set()
+for _pats in SECTIONS.values():
+    for _p in _pats:
+        HEADINGS.add(_p)
+HEADINGS |= {"概述", "特点", "应用", "说明", "功能描述", "引脚描述",
+             "features", "description", "general description", "overview"}
+_HEADING_PREFIX = re.compile(
+    r"^(?:" + "|".join(sorted((re.escape(h) for h in HEADINGS), key=len, reverse=True)) + r")\s*[:：]?\s*",
+    re.I)
+
+
+def _strip_heading(text: str) -> str:
+    """剥掉句首粘连的章节标题（如"引脚功能TEMP(PIN1):…"）。"""
+    prev = None
+    cur = text
+    for _ in range(3):
+        if prev == cur:
+            break
+        prev = cur
+        cur = _HEADING_PREFIX.sub("", cur, count=1).strip()
+    return cur
+
+
+def page_sentences(page, drop: set | None = None) -> list[str]:
+    """按"整页 → 合并折行 → 切成句子"取文本。
+
+    为什么不用 blocks：PDF 的**文本块边界也会切断句子**（实测出现"眠模式，…"这种
+    从词中间开始的碎片）。整页按阅读顺序取行再合并，切句后再要求句子有结尾标点，
+    可以同时解决"一句话拆成多行"和"半句碎片"两个问题。
+
+    drop：需要在切句前剔除的重复行（页眉/页脚），否则它们会和正文首句粘在一起。
+    """
+    out = []
+    try:
+        text = page.get_text("text")
+    except Exception:
+        return out
+    lines = []
+    for raw in text.split("\n"):
+        if drop and squash(raw) in drop:
+            continue
+        lines.append(raw)
+    merged = _merge_wrapped(lines)
+    for s in re.split(r"(?<=[。；;！!？?])", merged):
+        s = _strip_heading(s.strip())
+        if s:
+            out.append(s)
+    return out
+
+
+def repeated_lines(pages_text: list[str], min_ratio: float = 0.5, max_len: int = 60) -> set:
+    """找出在多页重复出现的短行（页眉/页脚/水印）。"""
+    from collections import Counter
+
+    counter: Counter = Counter()
+    for t in pages_text:
+        for ln in t.split("\n"):
+            s = squash(ln)
+            if s and len(s) <= max_len:
+                counter[s] += 1
+    total = max(1, len(pages_text))
+    need = max(3, int(total * min_ratio))
+    return {s for s, k in counter.items() if k >= need}
 
 
 def squash(text: str) -> str:
@@ -157,15 +245,54 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
         if card.pins:
             break
 
-    # 易踩坑：在应用/电气章节页里找含"必须/注意/否则"等强约束的句子
+    # 页眉/页脚：多页重复的短行，切句前先剔除，否则会和正文首句粘连
+    noise = repeated_lines(texts)
+
+    # 引脚说明的文本回退：很多国产手册把引脚写成段落（"TEMP(PIN1):电池温度检测输入端…"）
+    if not card.pins:
+        seen_pins = set()
+        for p in card.sections.get("pinout", [])[:3]:
+            for s in page_sentences(doc[p - 1], noise):
+                m = PIN_TEXT.match(s)
+                if not m:
+                    continue
+                name, no, desc = m.group(1), m.group(2), m.group(3).strip()
+                # 描述里常把下一个引脚的标题也并进来，截断到下一个 "NAME(PINn)"
+                desc = re.split(r"[A-Z][A-Z0-9_#/\-]{1,14}\s*[（(]\s*(?:PIN|Pin|pin)?\s*\d{1,2}\s*[)）]", desc)[0].strip()
+                if not desc or len(desc) < 4:
+                    continue
+                key = (no, name)
+                if key in seen_pins:
+                    continue
+                seen_pins.add(key)
+                card.pins.append({"cells": [no, name, desc[:120]], "page": p, "numeric": bool(NUM.search(desc))})
+                if len(card.pins) >= 16:
+                    break
+            if card.pins:
+                break
+
+    # 易踩坑：按句子匹配强约束，而不是按行（行会被折行切碎）
+    seen_gotcha = set()
     for key in ("application", "absolute_max", "electrical"):
         for p in card.sections.get(key, [])[:3]:
-            for line in texts[p - 1].split("\n"):
-                ln = line.strip()
-                if 12 <= len(ln) <= 120 and GOTCHA_HINT.search(ln):
-                    card.gotchas.append({"text": ln, "page": p})
-                    if len(card.gotchas) >= 8:
-                        break
+            for s in page_sentences(doc[p - 1], noise):
+                if not (14 <= len(s) <= 160):
+                    continue
+                if not s.endswith(("。", "；", ";", "！", "!", "？", "?")):
+                    continue          # 丢掉没有结尾标点的碎片（多为块边界切断的半句）
+                if re.match(r"^(否则|但是|而且|并且|因此|所以|以及|而|且|并)", s):
+                    continue          # 以上下文连词开头的半句，离开上文不可读
+                if PIN_TEXT.match(s):
+                    continue          # 引脚说明已经单独成表，不混进"易踩的坑"
+                if not GOTCHA_HINT.search(s):
+                    continue
+                sig = squash(s)[:16]
+                if sig in seen_gotcha:
+                    continue
+                seen_gotcha.add(sig)
+                card.gotchas.append({"text": s, "page": p})
+                if len(card.gotchas) >= 8:
+                    break
             if len(card.gotchas) >= 8:
                 break
 
@@ -238,28 +365,44 @@ def verify_item(page_words: list, page_sq: str, page: int, cells: list[str],
     return ok, False
 
 
-def _row_index(doc) -> list:
-    """每页重建表格后，把所有行压成"去空白字符串"，作为该页的事实索引。
+def _rows_index_of(doc, page_1based: int) -> list:
+    """单页的事实索引：表格行 + 文本行 + **合并后的整句**。
 
-    按行判定而不是按词坐标判定：多列表格里符号/最小/典型/最大值/单位横向分散，
-    几何邻近会系统性误杀（实测把模型版从 78% 误判到 35%）；
-    而"这一行里同时有符号和这个数"才是语义正解。
+    必须有整句：文字型条目（引脚说明、易踩的坑）是跨行的一句话，
+    只索引单行的话，引用探针永远找不到，会系统性误判为"页码不支持"。
     """
-    idx = []
-    for i in range(doc.page_count):
-        rows = []
-        try:
-            for t in extract(doc[i]):
-                for r in t["rows"]:
-                    rows.append(squash(" ".join(r)))
-        except Exception:
-            pass
-        for ln in doc[i].get_text("text").split("\n"):
+    page = doc[page_1based - 1]
+    rows: list = []
+    try:
+        for t in extract(page):
+            for r in t["rows"]:
+                rows.append(squash(" ".join(r)))
+    except Exception:
+        pass
+    try:
+        for ln in page.get_text("text").split("\n"):
             s = squash(ln)
             if s:
                 rows.append(s)
-        idx.append(rows)
-    return idx
+    except Exception:
+        pass
+    try:
+        for s in page_sentences(page):
+            q = squash(s)
+            if q:
+                rows.append(q)
+    except Exception:
+        pass
+    return rows
+
+
+def _row_index(doc) -> list:
+    """每页的事实索引（全量版本，评测脚本用）。
+
+    按行判定而不是按词坐标判定：多列表格里符号/最小/典型/最大值/单位横向分散，
+    几何邻近会系统性误杀（实测把模型版从 78% 误判到 35%）。
+    """
+    return [_rows_index_of(doc, i + 1) for i in range(doc.page_count)]
 
 
 def verify_card(card: Card, pdf_path: str, control: bool = True) -> dict:
@@ -267,15 +410,29 @@ def verify_card(card: Card, pdf_path: str, control: bool = True) -> dict:
 
     validity      ：声称的页码能否支持这条结论
     discrimination：同一条在远离的对照页上是否不再成立
+
+    性能：只对**被引用的页**做表格重建（按需 + 缓存），
+    避免为一张卡片把上百页手册全部重解析一遍。
     """
     doc = fitz.open(pdf_path)
-    row_idx = _row_index(doc)
-    doc.close()
-    npg = len(row_idx)
+    npg = doc.page_count
+    cache: dict = {}
 
-    def supported(rows: list, cells: list, kind: str):
+    def rows_for(page: int) -> list:
+        if page not in cache:
+            cache[page] = _rows_index_of(doc, page)
+        return cache[page]
+
+    def supported(page: int, cells: list, kind: str):
+        if not (1 <= page <= npg):
+            return None
+        rows = rows_for(page)
         if kind == "quote":
-            probe = squash(" ".join(cells))[:18]
+            # 用最长单元格做探针：引脚类条目是 ["脚号","脚名","描述"]，
+            # 拼起来的前缀（"1temp…"）和原文（"TEMP(PIN1):…"）对不上；
+            # 取描述本身才是原文里的连续片段。
+            longest = max(cells, key=len) if cells else ""
+            probe = squash(longest)[:18]
             if len(probe) < 8:
                 return None
             return any(probe in r for r in rows)
@@ -301,23 +458,29 @@ def verify_card(card: Card, pdf_path: str, control: bool = True) -> dict:
         for it in items:
             page = it.get("page") or 0
             cells = it.get("cells") or ([it.get("text")] if it.get("text") else [])
-            if not (1 <= page <= npg):
-                continue
-            ok = supported(row_idx[page - 1], cells, kind)
+            # 文字型条目（引脚说明从段落里抽的）按"引用句"校验更合理：
+            # 它不是表格行，用"符号+数值同行"去卡会系统性误判。
+            k = kind
+            if kind == "cell" and cells and len(cells[-1]) > 24:
+                k = "quote"
+            ok = supported(page, cells, k)
             if ok is None:
                 continue
             disc = False
             if control and npg >= 4:
                 ctrl = ((page + max(3, npg // 3) - 1) % npg) + 1
                 if ctrl != page:
-                    disc = supported(row_idx[ctrl - 1], cells, kind) is False
+                    disc = supported(ctrl, cells, k) is False
             checks.append({"bucket": bucket, "page": page, "ok": ok, "disc": disc,
                            "sample": (cells[0][:40] if cells else "")})
 
-    run(card.absolute_max, "absolute_max", "cell")
-    run(card.key_params, "key_params", "cell")
-    run(card.pins, "pins", "cell")
-    run(card.gotchas, "gotchas", "quote")
+    try:
+        run(card.absolute_max, "absolute_max", "cell")
+        run(card.key_params, "key_params", "cell")
+        run(card.pins, "pins", "cell")
+        run(card.gotchas, "gotchas", "quote")
+    finally:
+        doc.close()
 
     total = len(checks)
     ok = sum(1 for c in checks if c["ok"])

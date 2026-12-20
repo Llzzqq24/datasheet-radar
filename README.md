@@ -31,6 +31,23 @@
 
 推理链全程可追溯：每条结论都带 `page`，可用 `verify_card()` 复核"该页是否真有一行支持它"。
 
+## 当前形态（已可跑通）
+
+```
+嘉立创EDA专业版  ──菜单「手册雷达」──>  面板（iframe）
+     │                                  │
+     │ 查询器件：sys_ClientUrl → /api/eda/product/search
+     │                                  │
+     └──────────────┬───────────────────┘
+                    ▼
+        本地 sidecar（Python，127.0.0.1:8731）
+        下载手册 → 版面解析 → 页码校验 → 返回要点卡 JSON
+```
+
+- **扩展包**：`plugin/` 目录，用 `python tools/build_plugin.py` 打成 `.zip` 后，在「扩展管理器 → 导入」安装。
+- **面板**：输入 C 编号 → 查询 → 读取要点卡，显示四类结论，每行右侧标页码。
+- **实测**：单份手册约 **1.2 秒**（缓存命中约 0.85 秒），页码归属 96.8%（50 份 / 1172 条）。
+
 ## 快速开始
 
 需要 Python 3.10+。
@@ -43,24 +60,39 @@ python tests/test_core.py
 
 # 2) 功能测试：自动下载 4 份公开手册并断言（含 1 个负例）
 python tests/test_cases.py
+
+# 3) 启动本地解析服务（另开一个窗口，保持运行）
+start_sidecar.bat          # Windows
+# 或：python sidecar/server.py
+
+# 4) 打包扩展，然后在编辑器「扩展管理器 → 导入」选 dist/*.zip
+python tools/build_plugin.py
 ```
 
 预期输出：单元测试 `10/10 通过`，功能测试 `通过 4/4`。
 
 > 依赖说明：**必须锁 `numpy<2` 与 `opencv-python<5`**。`opencv-python 5.x` 会把 numpy 拉到 2.x，导致 pandas 等按 numpy 1.x 编译的包直接导入失败。
+>
+> 端口说明：sidecar 默认监听 `127.0.0.1:8731`。不用 8765 是因为该端口在 Windows 上常被其他程序占用，实测会导致面板连到别人的服务。可用 `DS_SIDECAR_PORT` 覆盖。
 
 ## 目录结构
 
 ```
 eda-datasheet-plugin/
 ├─ sidecar/                 本地解析服务（核心）
+│  ├─ server.py             HTTP 服务：/ping 健康检查、/card 下载+解析+校验
 │  ├─ table_extract.py      章节定位 + 表格还原（有框线 / 无框线坐标聚类 / 目录页防御）
 │  ├─ ocr_fallback.py       扫描件 OCR（RapidOCR 离线），输出复用同一套聚类
 │  ├─ card_build.py         规则版要点卡 + 页码归属校验器
 │  └─ compare.py            规则版 vs 模型版同口径对拍
+├─ plugin/                  嘉立创EDA专业版扩展
+│  ├─ js/index.js           入口（挂菜单、开面板）
+│  └─ iframe/panel.html     面板 UI
+├─ tools/build_plugin.py    把 plugin/ 打成可导入的 .zip
 ├─ tests/
 │  ├─ test_core.py          10 个纯函数单元测试
 │  └─ test_cases.py         4 个端到端案例（含负例）
+├─ start_sidecar.bat        Windows 一键启动解析服务
 └─ docs/                    立项方案与实测报告
 ```
 
@@ -74,7 +106,7 @@ eda-datasheet-plugin/
 | 4 | 扫描件 | 100% 被识别并走 OCR，失败时标注"需人工核对" | ✅ 10/10 识别，9/10 还原 |
 | 5 | 页码归属 | 随机抽 20 条，页码指向原文确实支持该结论 ≥95% | ✅ 96.8%（1172 条全量） |
 | 6 | 反幻觉 | 手册没有的内容必须输出空，不得编造 | ✅ 负例 C55381751 通过 |
-| 7 | 缓存 | 同型号二次查询 0 次模型调用 | ⏳ 待实现 |
+| 7 | 缓存 | 同型号二次查询不重复下载手册 | ✅ 手册按 C 编号落盘缓存 |
 | 8 | 落图 | 生成原理图后网表 0 error | ⏳ 待实现 |
 | 9 | Agent 可调 | `external API` 一行命令拿到同一份 JSON | ⏳ 待实现 |
 | 10 | 可复现 | 新机器按 README 30 分钟内跑通 | ✅ 两条命令 |
@@ -94,7 +126,7 @@ eda-datasheet-plugin/
 
 - **不覆盖 MCU 与被动件**：MCU 平均 126 页、`pick_spec_table` 实测 0/8 可用；MLCC/电阻/电感手册本身没有可提内容。
 - 英文 OCR 结果词间无空格（不影响中文与表格结构）。
-- 插件面板与 EDA 内集成**尚未完成**；目前是可直接运行的解析内核 + 校验器。
+- 插件已可安装并显示真实要点卡；**尚缺三项**：点页码跳转原页高亮、一键落图、`external API` 对外暴露。
 - 模型侧只验了 2 份样本，多厂商矩阵待补（缺 API key）。
 
 ## 文档

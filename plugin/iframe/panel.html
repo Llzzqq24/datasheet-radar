@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>手册雷达</title>
+  <style>
+    :root {
+      --fg: #1f2328; --muted: #6b7280; --line: #e5e7eb; --accent: #1f6feb;
+      --ok: #1a7f37; --bad: #cf222e; --bg-soft: #f6f8fa; --chip: #ddf4ff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --fg: #e6edf3; --muted: #9aa4af; --line: #30363d; --accent: #58a6ff;
+        --ok: #3fb950; --bad: #f85149; --bg-soft: #161b22; --chip: #1f2d3d;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 12px 14px;
+      font: 13px/1.55 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; color: var(--fg);
+    }
+    h1 { margin: 0 0 2px; font-size: 15px; font-weight: 600; }
+    .sub { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+    .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; background: var(--accent); color: #fff; font-size: 11px; vertical-align: middle; }
+    .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+    input[type="text"] {
+      flex: 1; font: inherit; font-size: 12px; padding: 4px 8px;
+      border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--fg);
+    }
+    button {
+      font: inherit; font-size: 12px; padding: 4px 12px; cursor: pointer;
+      border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--fg); white-space: nowrap;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    button:disabled { opacity: .55; cursor: default; }
+    button.primary { border-color: var(--accent); color: var(--accent); }
+
+    .status { font-size: 12px; color: var(--muted); min-height: 18px; margin-bottom: 8px; }
+    .status.ok { color: var(--ok); }
+    .status.bad { color: var(--bad); }
+
+    #result { display: none; }
+    #result.show { display: block; }
+
+    .head { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg-soft); margin-bottom: 10px; }
+    .head .name { font-weight: 600; }
+    .head .meta { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+
+    .sec { margin-bottom: 10px; }
+    .sec-title {
+      font-weight: 600; font-size: 12.5px; margin-bottom: 4px;
+      display: flex; align-items: center; gap: 6px;
+    }
+    .sec-title .n { color: var(--muted); font-weight: 400; font-size: 11.5px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    td { border-bottom: 1px solid var(--line); padding: 3px 4px; vertical-align: top; }
+    td.pg { width: 34px; color: var(--muted); text-align: right; white-space: nowrap; }
+    td.txt { font-family: Consolas, Menlo, monospace; word-break: break-word; }
+
+    .empty { color: var(--muted); font-size: 11.5px; font-style: italic; }
+    code { font-family: Consolas, Menlo, monospace; font-size: 11.5px; }
+  </style>
+</head>
+
+<body>
+  <h1>手册雷达 <span class="badge">v0.1.5</span></h1>
+  <div class="sub">选中器件 → 读取数据手册 → 带页码引用的要点卡</div>
+
+  <div class="bar">
+    <input type="text" id="code" value="C382139" placeholder="立创 C 编号，例如 C382139" />
+    <button id="btn-lookup">查询</button>
+    <button id="btn-card" class="primary" disabled>读取要点卡</button>
+  </div>
+
+  <div class="status" id="status">输入 C 编号后点「查询」</div>
+
+  <div id="result">
+    <div class="head">
+      <div class="name" id="part-name">—</div>
+      <div class="meta" id="part-meta"></div>
+    </div>
+    <div id="sections"></div>
+  </div>
+
+  <script>
+    (function () {
+      var API = "https://pro.lceda.cn/api/eda/product/search";
+      var PORTS = [8731, 8765];
+      var MARK = "datasheet-radar-sidecar";
+      var state = { code: "", pdf: "", part: null, port: null };
+
+      function $(id) { return document.getElementById(id); }
+      function setStatus(text, cls) {
+        var el = $("status");
+        el.textContent = text;
+        el.className = "status" + (cls ? " " + cls : "");
+      }
+      function esc(s) {
+        return String(s).replace(/[&<>"]/g, function (c) {
+          return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
+        });
+      }
+
+      async function fetchPart(code) {
+        var url = API + "?keyword=" + encodeURIComponent(code) + "&currPage=1&pageSize=5";
+        var r = await fetch(url, { cache: "no-store" });
+        var j = await r.json();
+        var list = (j.result && j.result.productList) || [];
+        return list.filter(function (p) { return p.code === code; })[0] || list[0] || null;
+      }
+
+      async function findSidecar() {
+        if (state.port) return state.port;
+        for (var i = 0; i < PORTS.length; i++) {
+          try {
+            var r = await fetch("http://127.0.0.1:" + PORTS[i] + "/ping", { cache: "no-store" });
+            var j = await r.json();
+            if (j && j.service === MARK) { state.port = PORTS[i]; return state.port; }
+          } catch (e) { /* 下一个 */ }
+        }
+        return null;
+      }
+
+      async function lookup() {
+        var code = $("code").value.trim();
+        if (!code) { setStatus("请输入 C 编号", "bad"); return; }
+        state.code = code; state.pdf = ""; state.part = null;
+        $("btn-card").disabled = true;
+        $("result").classList.remove("show");
+        $("sections").innerHTML = "";
+        setStatus("查询器件 " + code + " …");
+        try {
+          var p = await fetchPart(code);
+          if (!p) { setStatus("未找到该 C 编号", "bad"); return; }
+          state.part = p;
+          state.pdf = p.pdfFileUrl || "";
+          $("part-name").textContent = p.code + "  " + (p.name || "");
+          $("part-meta").textContent = "品牌：" + (p.brandName || "—") +
+            "｜品类：" + (p.catalogName || "—") +
+            "｜手册：" + (state.pdf ? "有直链" : "无直链");
+          $("result").classList.add("show");
+          if (state.pdf) {
+            $("btn-card").disabled = false;
+            setStatus("已取到器件信息，可读取要点卡");
+          } else {
+            setStatus("该器件没有手册直链，无法解析", "bad");
+          }
+        } catch (e) {
+          setStatus("查询失败：" + e.message, "bad");
+        }
+      }
+
+      function renderRows(items, cellText) {
+        if (!items || !items.length) return '<div class="empty">（未提取到）</div>';
+        var h = '<table>';
+        for (var i = 0; i < items.length; i++) {
+          h += "<tr><td class='txt'>" + esc(cellText(items[i])) +
+               "</td><td class='pg'>p" + (items[i].page || "?") + "</td></tr>";
+        }
+        return h + "</table>";
+      }
+
+      function renderCard(data) {
+        var card = data.card || {};
+        var v = data.verify || {};
+        var ms = data.ms || {};
+        var boxes = [
+          ["绝对最大值", card.absolute_max, function (it) { return (it.cells || []).join("  |  "); }],
+          ["关键参数", card.key_params, function (it) { return (it.cells || []).join("  |  "); }],
+          ["引脚说明", card.pins, function (it) { return (it.cells || []).join("  |  "); }],
+          ["易踩的坑", card.gotchas, function (it) { return it.text || ""; }]
+        ];
+        var total = 0;
+        var html = "";
+        for (var i = 0; i < boxes.length; i++) {
+          var name = boxes[i][0], items = boxes[i][1] || [], fn = boxes[i][2];
+          total += items.length;
+          html += '<div class="sec"><div class="sec-title">' + name +
+                  ' <span class="n">' + items.length + " 条</span></div>" +
+                  renderRows(items, fn) + "</div>";
+        }
+        $("sections").innerHTML = html;
+
+        var valid = v.total ? Math.round(v.ok / v.total * 100) : 0;
+        $("part-meta").textContent = ($("part-meta").textContent.split("｜页码归属")[0]) +
+          "｜" + card.pages + " 页｜" + total + " 条结论" +
+          "｜页码归属 " + valid + "%" +
+          "｜" + (ms.total || 0) + "ms" +
+          (data.download === "cached" ? "（手册已缓存）" : "");
+
+        if (!total) {
+          setStatus("该手册没有提取到可用内容（可能是手册本身无规格章节）", "bad");
+        } else if (valid >= 90) {
+          setStatus("✅ 已生成要点卡，页码归属 " + valid + "%", "ok");
+        } else {
+          setStatus("⚠ 已生成要点卡，但页码归属仅 " + valid + "%，建议人工核对", "bad");
+        }
+      }
+
+      async function loadCard() {
+        if (!state.code || !state.pdf) { setStatus("请先查询器件", "bad"); return; }
+        var btn = $("btn-card");
+        btn.disabled = true;
+        setStatus("定位解析服务…");
+        var port = await findSidecar();
+        if (!port) {
+          setStatus("❌ 找不到本地解析服务：请先双击 start_sidecar.bat 并保持窗口打开", "bad");
+          btn.disabled = false;
+          return;
+        }
+        setStatus("解析中：下载手册 + 版面分析 + 页码校验（首次约 1–3 秒）…");
+        try {
+          var url = "http://127.0.0.1:" + port + "/card?code=" + encodeURIComponent(state.code) +
+                    "&pdf=" + encodeURIComponent(state.pdf) + "&verify=1";
+          var r = await fetch(url, { cache: "no-store" });
+          var j = await r.json();
+          if (!j.ok) { setStatus("解析失败：" + (j.message || j.error || "未知错误"), "bad"); return; }
+          renderCard(j);
+        } catch (e) {
+          setStatus("解析请求失败：" + e.message, "bad");
+        } finally { btn.disabled = false; }
+      }
+
+      $("btn-lookup").addEventListener("click", lookup);
+      $("btn-card").addEventListener("click", loadCard);
+      $("code").addEventListener("keydown", function (e) { if (e.key === "Enter") lookup(); });
+    })();
+  </script>
+</body>
+
+</html>
