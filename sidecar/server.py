@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 # 8731 是刻意选的：8765 在 Windows 上常被别的程序占用，
 # 实测面板连上 8765 却拿到别的服务的 JSON（字段全 undefined）。
 DEFAULT_PORT = int(os.environ.get("DS_SIDECAR_PORT", "8731"))
@@ -391,6 +391,22 @@ def render_page_png(pdf_path: str, page_no: int, tokens: list[str],
         doc.close()
 
 
+_UI_STATE: dict = {"code": "", "pdf": "", "title": ""}
+
+
+def build_circuit(code: str, pdf: str) -> dict:
+    """要点卡 → 参考电路描述。"""
+    from card_build import build
+    from circuit_gen import generate
+
+    path = os.path.join(CACHE_DIR, f"{code}.pdf")
+    _download_pdf(_abs_pdf_url(pdf), path)
+    card = build(code, path)
+    spec = generate(card)
+    spec["pdf"] = _abs_pdf_url(pdf)
+    return spec
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "DatasheetRadar/0.2"
 
@@ -414,6 +430,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(204)
         self._cors()
         self.end_headers()
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        path = u.path.rstrip("/") or "/"
+        if path == "/ui-state":
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(body.decode("utf-8") or "{}")
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                if data.get("code"):
+                    _UI_STATE["code"] = str(data["code"])
+                if data.get("pdf"):
+                    _UI_STATE["pdf"] = str(data["pdf"])
+                if "title" in data:
+                    _UI_STATE["title"] = str(data.get("title") or "")
+            self._json({"ok": True, "state": _UI_STATE})
+            return
+        self._json({"ok": False, "error": "not_found", "path": path}, 404)
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -490,6 +527,23 @@ class Handler(BaseHTTPRequestHandler):
             self._cors()
             self.end_headers()
             self.wfile.write(png)
+            return
+
+        if path == "/ui-state":
+            self._json({"ok": True, "state": _UI_STATE})
+            return
+
+        if path == "/circuit":
+            code = (qs.get("code") or [""])[0] or _UI_STATE.get("code", "")
+            pdf = (qs.get("pdf") or [""])[0] or _UI_STATE.get("pdf", "")
+            if not code or not pdf:
+                self._json({"ok": False, "error": "need code & pdf"}, 400)
+                return
+            try:
+                self._json(build_circuit(code, pdf), 200)
+            except Exception as e:
+                self._json({"ok": False, "error": "exception",
+                            "message": f"{type(e).__name__}: {e}"}, 500)
             return
 
         self._json({"ok": False, "error": "not_found", "path": path}, 404)

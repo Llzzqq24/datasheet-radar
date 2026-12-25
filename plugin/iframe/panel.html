@@ -74,7 +74,7 @@
 </head>
 
 <body>
-  <h1>手册雷达 <span class="badge">v0.1.8</span></h1>
+  <h1>手册雷达 <span class="badge">v0.1.11</span></h1>
   <div class="sub">选中器件 → 读取数据手册 → 带页码的要点卡（点页码可看原文）</div>
 
   <div class="bar">
@@ -175,6 +175,11 @@
           if (!p) { setStatus("未找到该 C 编号", "bad"); return; }
           state.pdf = p.pdfFileUrl || "";
           $("part-name").textContent = p.code + "  " + (p.name || "");
+          // 把上次查询的器件告诉 sidecar，「手册雷达 → 生成参考电路」会用它
+          fetch("http://127.0.0.1:" + (state.port || PORTS[0]) + "/ui-state", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: state.code, pdf: state.pdf, title: p.name || "" })
+          }).catch(function () {});
           state.metaBase = "品牌：" + (p.brandName || "—") + "｜品类：" + (p.catalogName || "—") +
             "｜手册：" + (state.pdf ? "有直链" : "无直链");
           $("part-meta").textContent = state.metaBase;

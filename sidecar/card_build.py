@@ -29,7 +29,7 @@ GOTCHA_HINT = re.compile(r"(注意|必须|不得超过|不能|否则|会进入|�
 ASCII_END = re.compile(r"[A-Za-z0-9]$")
 ASCII_START = re.compile(r"^[A-Za-z0-9]")
 PIN_TEXT = re.compile(
-    r"^([A-Z][A-Z0-9_#/\-]{1,14})\s*[（(]\s*(?:PIN|Pin|pin)?\s*(\d{1,2})\s*[)）]\s*[:：]?\s*(.{4,})$")
+    r"([A-Z][A-Z0-9_#/\-]{1,14})\s*[（(]\s*(?:PIN|Pin|pin)?\s*(\d{1,2})\s*[)）]\s*[:：]?\s*")
 
 
 def _merge_wrapped(lines: list[str]) -> str:
@@ -267,6 +267,25 @@ def _match_rects(lines: list, text: str, max_lines: int = 6) -> list:
     return out
 
 
+def _normalize_pins(pins: list[dict]) -> list[dict]:
+    """统一引脚条目为 [脚号, 脚名, 描述]。
+
+    有些手册的引脚表是"名字在前、编号在后"（如 TLC555 的中文版），
+    这里把顺序翻过来；脚号不是数字的行（表头、分类）保留原样。
+    """
+    num_ok = re.compile(r"^\d{1,3}[A-Za-z]?$")
+    out = []
+    for it in pins:
+        c = list(it.get("cells") or [])
+        if len(c) >= 2:
+            a, b = c[0].strip(), c[1].strip()
+            if not num_ok.match(a) and num_ok.match(b):
+                c[0], c[1] = b, a
+        it["cells"] = c
+        out.append(it)
+    return out
+
+
 def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
     doc = fitz.open(pdf_path)
     card = Card(code=code, pages=doc.page_count)
@@ -375,23 +394,28 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
         seen_pins = set()
         for p in card.sections.get("pinout", [])[:3]:
             for s in page_sentences(doc[p - 1], noise):
-                m = PIN_TEXT.match(s)
-                if not m:
-                    continue
-                name, no, desc = m.group(1), m.group(2), m.group(3).strip()
-                # 描述里常把下一个引脚的标题也并进来，截断到下一个 "NAME(PINn)"
-                desc = re.split(r"[A-Z][A-Z0-9_#/\-]{1,14}\s*[（(]\s*(?:PIN|Pin|pin)?\s*\d{1,2}\s*[)）]", desc)[0].strip()
-                if not desc or len(desc) < 4:
-                    continue
-                key = (no, name)
-                if key in seen_pins:
-                    continue
-                seen_pins.add(key)
-                item = {"cells": [no, name, desc[:120]], "page": p, "numeric": bool(NUM.search(desc))}
-                rects = _locate(p, s)
-                if rects:
-                    item["rects"] = rects
-                card.pins.append(item)
+                # 一句里常并排多个引脚的标题（"GND(PIN3):电源地VCC(PIN4):输入电压正端…"），
+                # 逐个匹配并切成各自的小段，不能只 match 第一个。
+                matches = list(PIN_TEXT.finditer(s))
+                for mi, m in enumerate(matches):
+                    name, no = m.group(1), m.group(2)
+                    start = m.end()
+                    end = matches[mi + 1].start() if mi + 1 < len(matches) else len(s)
+                    desc = s[start:end].strip()
+                    desc = re.split(r"[A-Z][A-Z0-9_#/\-]{1,14}\s*[（(]\s*(?:PIN|Pin|pin)?\s*\d{1,2}\s*[)）]", desc)[0].strip()
+                    if not desc or len(desc) < 2:
+                        continue
+                    key = (no, name)
+                    if key in seen_pins:
+                        continue
+                    seen_pins.add(key)
+                    item = {"cells": [no, name, desc[:120]], "page": p, "numeric": bool(NUM.search(desc))}
+                    rects = _locate(p, s)
+                    if rects:
+                        item["rects"] = rects
+                    card.pins.append(item)
+                    if len(card.pins) >= 16:
+                        break
                 if len(card.pins) >= 16:
                     break
             if card.pins:
@@ -425,6 +449,8 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
                     break
             if len(card.gotchas) >= 8:
                 break
+
+    card.pins = _normalize_pins(card.pins)
 
     if not card.sections:
         card.notes.append("未定位到任何标准章节，仅返回基础信息")
