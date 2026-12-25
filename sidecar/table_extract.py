@@ -36,10 +36,10 @@ def _rows_by_y(words: list, page: fitz.Page) -> list[dict]:
     for w in sorted(words, key=lambda x: (x[1], x[0])):
         for b in buckets:
             if abs(b["y"] - w[1]) <= tol:
-                b["words"].append((w[0], w[1], w[2], w[4]))
+                b["words"].append((w[0], w[1], w[2], w[3], w[4]))
                 break
         else:
-            buckets.append({"y": w[1], "words": [(w[0], w[1], w[2], w[4])]})
+            buckets.append({"y": w[1], "words": [(w[0], w[1], w[2], w[3], w[4])]})
     for b in buckets:
         b["words"].sort(key=lambda t: t[0])
     return sorted(buckets, key=lambda b: b["y"])
@@ -63,7 +63,7 @@ def is_toc_page(page: fitz.Page) -> bool:
         ws = r["words"]
         if len(ws) < 2:
             continue
-        first, last = ws[0][3], ws[-1][3]
+        first, last = ws[0][4], ws[-1][4]
         last_right = ws[-1][2]
         if SECTION_NO.match(first) and PAGE_NO.match(last) and last_right >= right:
             hits += 1
@@ -83,6 +83,22 @@ def _drop_empty_columns(table: list[list[str]], min_fill: float = 0.20) -> list[
     return [[(r[i] if i < len(r) else "") for i in keep] for r in table]
 
 
+def _union_bbox(rects) -> list | None:
+    """把若干矩形并成一个包围盒 [x0,y0,x1,y1]；全空返回 None。"""
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for r in rects:
+        if r is None:
+            continue
+        try:
+            xs0.append(float(r[0])); ys0.append(float(r[1]))
+            xs1.append(float(r[2])); ys1.append(float(r[3]))
+        except Exception:
+            continue
+    if not xs0:
+        return None
+    return [min(xs0), min(ys0), max(xs1), max(ys1)]
+
+
 def extract_ruled(page: fitz.Page) -> list[dict]:
     out = []
     try:
@@ -91,15 +107,65 @@ def extract_ruled(page: fitz.Page) -> list[dict]:
         return out
     for t in tabs.tables:
         try:
-            rows = t.extract()
+            raw_rows = t.extract()
         except Exception:
             continue
-        cleaned = [[(c or "").replace("\n", " ").strip() for c in row] for row in rows]
-        cleaned = [r for r in cleaned if any(r)]
-        cleaned = _drop_empty_columns(cleaned)
-        cleaned = [r for r in cleaned if sum(1 for c in r if c) >= 2]
-        if len(cleaned) >= 2:
-            out.append({"rows": cleaned, "engine": "ruled"})
+
+        # ---- 几何：行带(band) + 跨行合并单元格 ----
+        # 整行并集不可用：合并单元格（如跨两行的 ESD 符号格）会把邻行一起框进去。
+        # 做法：每行取"本行高度的单元格"求并集得到行带；再收集跨行合并单元格，
+        # 凡是纵向覆盖到某行的，都补进该行的高亮框（符号格对两行都有效）。
+        row_cells: list = []
+        for row in t.rows:
+            row_cells.append([c for c in (row.cells or []) if c is not None])
+
+        bands: list = []
+        merged_cells: list = []
+        for cs in row_cells:
+            if not cs:
+                bands.append(None)
+                continue
+            hs = sorted(float(c[3]) - float(c[1]) for c in cs)
+            hmin = max(1.0, hs[0])
+            band_cs = [c for c in cs if (float(c[3]) - float(c[1])) <= hmin * 1.5]
+            for c in cs:
+                if (float(c[3]) - float(c[1])) > hmin * 1.5:
+                    merged_cells.append(c)
+            bands.append(_union_bbox(band_cs) or _union_bbox(cs))
+
+        def rects_for_row(i: int) -> list:
+            b = bands[i] if i < len(bands) else None
+            if not b:
+                return []
+            rs = [b]
+            for m in merged_cells:
+                if float(m[1]) < b[3] - 1 and float(m[3]) > b[1] + 1:   # 纵向重叠
+                    rs.append([float(m[0]), float(m[1]), float(m[2]), float(m[3])])
+            return rs
+
+        # ---- 文本清洗（与之前一致，但要把几何一起带上）----
+        items = []
+        for i, row in enumerate(raw_rows):
+            cells = [(c or "").replace("\n", " ").strip() for c in row]
+            if not any(cells):
+                continue
+            items.append((cells, bands[i] if i < len(bands) else None, rects_for_row(i)))
+
+        if items:
+            ncol = max(len(c) for c, _, _ in items)
+            fill = [sum(1 for c, _, _ in items if i < len(c) and c[i]) / len(items) for i in range(ncol)]
+            keep = [i for i in range(ncol) if fill[i] >= 0.20]
+            if keep:
+                items = [([(c[i] if i < len(c) else "") for i in keep], b, rs) for c, b, rs in items]
+
+        items = [(c, b, rs) for c, b, rs in items if sum(1 for x in c if x) >= 2]
+        if len(items) >= 2:
+            out.append({
+                "rows": [c for c, _, _ in items],
+                "boxes": [b for _, b, _ in items],
+                "rects": [rs for _, _, rs in items],
+                "engine": "ruled",
+            })
     return out
 
 
@@ -181,10 +247,10 @@ def _assign(row: dict, anchors: list[float], tol: float = 8.0) -> list[str]:
     最容易在最近锚点法里错列。
     """
     if len(anchors) == 1:
-        return [" ".join(t[3] for t in row["words"])]
+        return [" ".join(t[4] for t in row["words"])]
     bounds = [(anchors[i] + anchors[i + 1]) / 2 for i in range(len(anchors) - 1)]
     cells = [""] * len(anchors)
-    for x0, y0, x1, txt in row["words"]:
+    for x0, y0, x1, y1, txt in row["words"]:
         idx = 0
         while idx < len(bounds) and x0 > bounds[idx]:
             idx += 1
@@ -220,10 +286,22 @@ def extract_borderless(page: fitz.Page, words: list | None = None) -> list[dict]
         if len(anchors) < 2:
             continue
         table = [_assign(r, anchors) for r in blk]
-        table = [r for r in table if sum(1 for c in r if c) >= 2]
-        table = _drop_heading_rows(table)
-        if len(table) >= 3:
-            out.append({"rows": table, "engine": "cluster"})
+        boxes = [_union_bbox([(w[0], w[1], w[2], w[3]) for w in r["words"]]) for r in blk]
+        pairs = [(c, b) for c, b in zip(table, boxes) if sum(1 for x in c if x) >= 2]
+        kept = []
+        for c, b in pairs:
+            joined = " ".join(x for x in c if x)
+            letters = [ch for ch in joined if ch.isalpha()]
+            if (not NUMISH.search(joined) and letters and all(ch.isupper() for ch in letters)
+                    and len([x for x in c if x]) <= 4):
+                continue          # 标题行
+            kept.append((c, b))
+        if len(kept) >= 3:
+            out.append({
+                "rows": [c for c, _ in kept],
+                "boxes": [b for _, b in kept],
+                "engine": "cluster",
+            })
     return out
 
 

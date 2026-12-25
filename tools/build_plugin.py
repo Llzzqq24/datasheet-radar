@@ -19,7 +19,7 @@ OUT_DIR = os.path.join(ROOT, "dist")
 NAME = "datasheet-radar"
 UUID = "5f3c9a71b8d24e06a1c7d35e9b40f28a"   # 固定不变，升级时保持同一 uuid
 DISPLAY = "手册雷达"
-VERSION = "0.1.5"
+VERSION = "0.1.8"
 PUBLISHER = "datasheet-radar"
 DESCRIPTION = "选中器件，把数据手册变成带页码引用的结构化要点卡"
 

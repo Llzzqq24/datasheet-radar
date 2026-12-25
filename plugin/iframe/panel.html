@@ -7,23 +7,23 @@
   <style>
     :root {
       --fg: #1f2328; --muted: #6b7280; --line: #e5e7eb; --accent: #1f6feb;
-      --ok: #1a7f37; --bad: #cf222e; --bg-soft: #f6f8fa; --chip: #ddf4ff;
+      --ok: #1a7f37; --bad: #cf222e; --bg-soft: #f6f8fa;
     }
     @media (prefers-color-scheme: dark) {
       :root {
         --fg: #e6edf3; --muted: #9aa4af; --line: #30363d; --accent: #58a6ff;
-        --ok: #3fb950; --bad: #f85149; --bg-soft: #161b22; --chip: #1f2d3d;
+        --ok: #3fb950; --bad: #f85149; --bg-soft: #161b22;
       }
     }
     * { box-sizing: border-box; }
     body {
-      margin: 0; padding: 12px 14px;
+      margin: 0; padding: 12px 14px; height: 100vh; display: flex; flex-direction: column;
       font: 13px/1.55 "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; color: var(--fg);
     }
     h1 { margin: 0 0 2px; font-size: 15px; font-weight: 600; }
     .sub { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
     .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; background: var(--accent); color: #fff; font-size: 11px; vertical-align: middle; }
-    .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+    .bar { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
     input[type="text"] {
       flex: 1; font: inherit; font-size: 12px; padding: 4px 8px;
       border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--fg);
@@ -36,37 +36,46 @@
     button:disabled { opacity: .55; cursor: default; }
     button.primary { border-color: var(--accent); color: var(--accent); }
 
-    .status { font-size: 12px; color: var(--muted); min-height: 18px; margin-bottom: 8px; }
+    .status { font-size: 12px; color: var(--muted); min-height: 18px; margin-bottom: 6px; }
     .status.ok { color: var(--ok); }
     .status.bad { color: var(--bad); }
 
-    #result { display: none; }
+    #result { display: none; overflow: auto; flex: 1; }
     #result.show { display: block; }
-
     .head { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--bg-soft); margin-bottom: 10px; }
     .head .name { font-weight: 600; }
     .head .meta { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
 
     .sec { margin-bottom: 10px; }
-    .sec-title {
-      font-weight: 600; font-size: 12.5px; margin-bottom: 4px;
-      display: flex; align-items: center; gap: 6px;
-    }
+    .sec-title { font-weight: 600; font-size: 12.5px; margin-bottom: 4px; display: flex; gap: 6px; align-items: center; }
     .sec-title .n { color: var(--muted); font-weight: 400; font-size: 11.5px; }
-
     table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
     td { border-bottom: 1px solid var(--line); padding: 3px 4px; vertical-align: top; }
-    td.pg { width: 34px; color: var(--muted); text-align: right; white-space: nowrap; }
     td.txt { font-family: Consolas, Menlo, monospace; word-break: break-word; }
-
+    td.pg { width: 46px; text-align: right; }
+    .pglink {
+      border: 1px solid var(--line); border-radius: 9px; background: transparent;
+      color: var(--accent); padding: 0 6px; font-size: 11px; cursor: pointer; line-height: 17px;
+    }
+    .pglink:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
     .empty { color: var(--muted); font-size: 11.5px; font-style: italic; }
-    code { font-family: Consolas, Menlo, monospace; font-size: 11.5px; }
+
+    #viewer { display: none; flex: 1; flex-direction: column; min-height: 0; }
+    #viewer.show { display: flex; }
+    .viewer-bar {
+      display: flex; align-items: center; gap: 10px; margin-bottom: 6px;
+      font-size: 12px; color: var(--muted); flex-wrap: wrap;
+    }
+    .viewer-bar .pgno { color: var(--fg); font-weight: 600; }
+    #viewer-img-wrap { flex: 1; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+    #viewer-img { display: block; width: 100%; height: auto; }
+    .hint { color: var(--muted); font-size: 11.5px; }
   </style>
 </head>
 
 <body>
-  <h1>手册雷达 <span class="badge">v0.1.5</span></h1>
-  <div class="sub">选中器件 → 读取数据手册 → 带页码引用的要点卡</div>
+  <h1>手册雷达 <span class="badge">v0.1.8</span></h1>
+  <div class="sub">选中器件 → 读取数据手册 → 带页码的要点卡（点页码可看原文）</div>
 
   <div class="bar">
     <input type="text" id="code" value="C382139" placeholder="立创 C 编号，例如 C382139" />
@@ -84,12 +93,24 @@
     <div id="sections"></div>
   </div>
 
+  <div id="viewer">
+    <div class="viewer-bar">
+      <button id="btn-back">← 返回要点卡</button>
+      <span class="pgno" id="viewer-pg">第 ? 页</span>
+      <span id="viewer-info"></span>
+      <span class="hint">黄色框为命中位置</span>
+    </div>
+    <div id="viewer-img-wrap">
+      <img id="viewer-img" alt="手册原页" />
+    </div>
+  </div>
+
   <script>
     (function () {
       var API = "https://pro.lceda.cn/api/eda/product/search";
       var PORTS = [8731, 8765];
       var MARK = "datasheet-radar-sidecar";
-      var state = { code: "", pdf: "", part: null, port: null };
+      var state = { code: "", pdf: "", port: null, metaBase: "" };
 
       function $(id) { return document.getElementById(id); }
       function setStatus(text, cls) {
@@ -103,12 +124,30 @@
         });
       }
 
+      // 把一条结论转成"到原文里能搜到的词"
+      function tokensFor(item, kind) {
+        var cells = item.cells || (item.text ? [item.text] : []);
+        var out = [];
+        if (kind === "quote") {
+          // 整句发过去：sidecar 会做跨行定位，把整句覆盖的每一行都框出来。
+          // 只发前几个字的话，界面只会框住句首（之前的问题）。
+          var longest = cells.slice().sort(function (a, b) { return b.length - a.length; })[0] || "";
+          if (longest.length >= 6) out.push(longest.slice(0, 100));
+          return out;
+        }
+        var symbol = cells.filter(function (c) { return /[A-Za-z\u4e00-\u9fff]/.test(c); })[0];
+        var num = cells.filter(function (c) { return /\d/.test(c); })[0];
+        if (symbol) out.push(symbol.slice(0, 14));
+        if (num && num !== symbol) out.push(num.slice(0, 14));
+        return out;
+      }
+
       async function fetchPart(code) {
         var url = API + "?keyword=" + encodeURIComponent(code) + "&currPage=1&pageSize=5";
         var r = await fetch(url, { cache: "no-store" });
         var j = await r.json();
         var list = (j.result && j.result.productList) || [];
-        return list.filter(function (p) { return p.code === code; })[0] || list[0] || null;
+        return list.filter(function (p) { return p.code === code; })[0] || null;
       }
 
       async function findSidecar() {
@@ -126,7 +165,7 @@
       async function lookup() {
         var code = $("code").value.trim();
         if (!code) { setStatus("请输入 C 编号", "bad"); return; }
-        state.code = code; state.pdf = ""; state.part = null;
+        state.code = code; state.pdf = ""; state.port = null;
         $("btn-card").disabled = true;
         $("result").classList.remove("show");
         $("sections").innerHTML = "";
@@ -134,12 +173,11 @@
         try {
           var p = await fetchPart(code);
           if (!p) { setStatus("未找到该 C 编号", "bad"); return; }
-          state.part = p;
           state.pdf = p.pdfFileUrl || "";
           $("part-name").textContent = p.code + "  " + (p.name || "");
-          $("part-meta").textContent = "品牌：" + (p.brandName || "—") +
-            "｜品类：" + (p.catalogName || "—") +
+          state.metaBase = "品牌：" + (p.brandName || "—") + "｜品类：" + (p.catalogName || "—") +
             "｜手册：" + (state.pdf ? "有直链" : "无直链");
+          $("part-meta").textContent = state.metaBase;
           $("result").classList.add("show");
           if (state.pdf) {
             $("btn-card").disabled = false;
@@ -152,12 +190,23 @@
         }
       }
 
-      function renderRows(items, cellText) {
+      function renderRows(items, kind) {
         if (!items || !items.length) return '<div class="empty">（未提取到）</div>';
-        var h = '<table>';
+        var h = "<table>";
         for (var i = 0; i < items.length; i++) {
-          h += "<tr><td class='txt'>" + esc(cellText(items[i])) +
-               "</td><td class='pg'>p" + (items[i].page || "?") + "</td></tr>";
+          var it = items[i];
+          var txt = it.text ? it.text : (it.cells || []).join("  |  ");
+          var page = it.page || 0;
+          var toks = tokensFor(it, kind);
+          // 卡片自带精确坐标：优先用它高亮（不会命中同名/同值的其他行）
+          var boxes = [];
+          if (it.rects && it.rects.length) boxes = it.rects;
+          else if (it.bbox && it.bbox.length === 4) boxes = [it.bbox];
+          h += "<tr><td class='txt'>" + esc(txt) + "</td><td class='pg'>" +
+               (page ? "<button class='pglink' data-page='" + page + "' data-tok='" +
+                        esc(JSON.stringify(toks)) + "' data-box='" +
+                        esc(JSON.stringify(boxes)) + "'>p" + page + "</button>" : "—") +
+               "</td></tr>";
         }
         return h + "</table>";
       }
@@ -167,36 +216,87 @@
         var v = data.verify || {};
         var ms = data.ms || {};
         var boxes = [
-          ["绝对最大值", card.absolute_max, function (it) { return (it.cells || []).join("  |  "); }],
-          ["关键参数", card.key_params, function (it) { return (it.cells || []).join("  |  "); }],
-          ["引脚说明", card.pins, function (it) { return (it.cells || []).join("  |  "); }],
-          ["易踩的坑", card.gotchas, function (it) { return it.text || ""; }]
+          ["绝对最大值", card.absolute_max, "cell"],
+          ["关键参数", card.key_params, "cell"],
+          ["引脚说明", card.pins, "cell"],
+          ["易踩的坑", card.gotchas, "quote"]
         ];
-        var total = 0;
-        var html = "";
+        var total = 0, html = "";
         for (var i = 0; i < boxes.length; i++) {
-          var name = boxes[i][0], items = boxes[i][1] || [], fn = boxes[i][2];
+          var name = boxes[i][0], items = boxes[i][1] || [], kind = boxes[i][2];
           total += items.length;
           html += '<div class="sec"><div class="sec-title">' + name +
                   ' <span class="n">' + items.length + " 条</span></div>" +
-                  renderRows(items, fn) + "</div>";
+                  renderRows(items, kind) + "</div>";
         }
         $("sections").innerHTML = html;
 
         var valid = v.total ? Math.round(v.ok / v.total * 100) : 0;
-        $("part-meta").textContent = ($("part-meta").textContent.split("｜页码归属")[0]) +
-          "｜" + card.pages + " 页｜" + total + " 条结论" +
-          "｜页码归属 " + valid + "%" +
-          "｜" + (ms.total || 0) + "ms" +
-          (data.download === "cached" ? "（手册已缓存）" : "");
+        $("part-meta").textContent = state.metaBase +
+          "｜" + card.pages + " 页｜" + total + " 条结论｜页码归属 " + valid + "%｜" +
+          (ms.total || 0) + "ms" + (data.download === "cached" ? "（手册已缓存）" : "");
 
-        if (!total) {
-          setStatus("该手册没有提取到可用内容（可能是手册本身无规格章节）", "bad");
-        } else if (valid >= 90) {
-          setStatus("✅ 已生成要点卡，页码归属 " + valid + "%", "ok");
-        } else {
-          setStatus("⚠ 已生成要点卡，但页码归属仅 " + valid + "%，建议人工核对", "bad");
+        if (!total) setStatus("该手册没有提取到可用内容（可能是手册本身无规格章节）", "bad");
+        else if (valid >= 90) setStatus("✅ 已生成要点卡，点任意页码可看原文高亮", "ok");
+        else setStatus("⚠ 已生成要点卡，页码归属仅 " + valid + "%，建议人工核对", "bad");
+
+        // 绑定页码点击
+        var btns = $("sections").querySelectorAll(".pglink");
+        for (var k = 0; k < btns.length; k++) {
+          btns[k].addEventListener("click", function () {
+            var page = parseInt(this.getAttribute("data-page"), 10);
+            var toks = [], boxes = [];
+            try { toks = JSON.parse(this.getAttribute("data-tok") || "[]"); } catch (e) {}
+            try { boxes = JSON.parse(this.getAttribute("data-box") || "[]"); } catch (e) {}
+            showPage(page, toks, boxes);
+          });
         }
+      }
+
+      async function showPage(page, tokens, boxes) {
+        var port = await findSidecar();
+        if (!port) { setStatus("❌ 找不到本地解析服务，无法渲染原页", "bad"); return; }
+        $("result").classList.remove("show");
+        $("viewer").classList.add("show");
+        $("viewer-pg").textContent = "第 " + page + " 页";
+        $("viewer-info").textContent = "渲染中…";
+        $("viewer-img").removeAttribute("src");
+
+        var url = "http://127.0.0.1:" + port + "/page.png?code=" + encodeURIComponent(state.code) +
+                  "&pdf=" + encodeURIComponent(state.pdf) +
+                  "&page=" + page + "&w=1500";
+        if (boxes && boxes.length) {
+          // 精确坐标（提取时记录的位置）：这是主流路径
+          url += "&rects=" + encodeURIComponent(JSON.stringify(boxes));
+        } else {
+          // 没有坐标时退回关键词搜索（旧卡兼容）
+          for (var i = 0; i < tokens.length; i++) {
+            url += "&hl=" + encodeURIComponent(tokens[i]);
+          }
+        }
+        var t0 = Date.now();
+        try {
+          var r = await fetch(url, { cache: "no-store" });
+          if (!r.ok) {
+            var msg = "渲染失败 HTTP " + r.status;
+            try { var j = await r.json(); msg += "：" + (j.message || j.error); } catch (e) {}
+            $("viewer-info").textContent = msg;
+            return;
+          }
+          var hits = r.headers.get("X-Highlights");
+          var blob = await r.blob();
+          $("viewer-img").src = URL.createObjectURL(blob);
+          $("viewer-info").textContent =
+            "命中高亮 " + (hits === null ? "?" : hits) + " 处｜" + (Date.now() - t0) + "ms";
+        } catch (e) {
+          $("viewer-info").textContent = "渲染请求失败：" + e.message;
+        }
+      }
+
+      function backToCard() {
+        $("viewer").classList.remove("show");
+        $("result").classList.add("show");
+        $("viewer-img").removeAttribute("src");
       }
 
       async function loadCard() {
@@ -225,6 +325,7 @@
 
       $("btn-lookup").addEventListener("click", lookup);
       $("btn-card").addEventListener("click", loadCard);
+      $("btn-back").addEventListener("click", backToCard);
       $("code").addEventListener("keydown", function (e) { if (e.key === "Enter") lookup(); });
     })();
   </script>

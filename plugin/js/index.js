@@ -9,7 +9,7 @@
 "use strict";
 
 var DatasheetRadar = (function () {
-  var VERSION = "0.1.5";
+  var VERSION = "0.1.8";
   var PANEL_ID = "datasheetRadarPanel";
   var PANEL_HTML = "/iframe/panel.html";
 
@@ -40,7 +40,7 @@ var DatasheetRadar = (function () {
   async function openPanel() {
     log("openPanel()");
     try {
-      var ok = await eda.sys_IFrame.openIFrame(PANEL_HTML, 620, 580, PANEL_ID, {
+      var ok = await eda.sys_IFrame.openIFrame(PANEL_HTML, 700, 640, PANEL_ID, {
         title: "手册雷达",
         minimizeButton: true,
         maximizeButton: true,

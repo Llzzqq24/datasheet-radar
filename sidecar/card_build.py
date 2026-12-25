@@ -160,21 +160,122 @@ def _pin_density(rows: list[list[str]]) -> float:
     return hit / len(body)
 
 
-def _rows_to_items(rows: list[list[str]], page: int, limit: int = 24) -> list[dict]:
+# 条件类词：出现在首列时，说明它是上一行"符号"下的续行（合并单元格）
+COND_HEADS = {"mm", "hbm", "cdm", "dc", "ac", "typ", "max", "min", "peak",
+              "连续", "峰值", "典型", "最大", "最小", "非重复"}
+
+
+def _merge_condition_rows(rows: list[list[str]]) -> list[list[str]]:
+    """把"条件续行"归并到上一行的符号下。
+
+    实测 TP4056 的绝对值表里 `ESD` 与 `MM` 被拆成两行，且第二行首列是**空的**
+    （原表符号列是合并单元格）：`['ESD','HBM','2000','V']` + `['','MM','200','V']`。
+    正确读法是同一符号下的两档条件（ESD 的 HBM / MM）。
+    只对白名单里的条件词生效，避免把 `VDD`、`VCC` 这类真符号误并。
+    """
+    out: list[list[str]] = []
+    for raw in rows:
+        cells = [c.strip() if c else "" for c in raw]
+        if out:
+            prev_sym = out[-1][0].strip() if out[-1] else ""
+            # 形如 ['', 'MM', '200', 'V']：首列为空，第二列是条件词
+            if cells and not cells[0] and len(cells) >= 3 and cells[1].lower() in COND_HEADS and prev_sym:
+                cells = [f"{prev_sym}|{cells[1]}"] + cells[2:]
+            # 形如 ['MM', '200', 'V']：首列本身就是条件词
+            elif cells and cells[0].lower() in COND_HEADS and prev_sym and len(cells) >= 2:
+                cells[0] = f"{prev_sym}|{cells[0]}"
+        out.append(cells)
+    return out
+
+
+def _rows_to_items(rows: list[list[str]], page: int, limit: int = 24, boxes=None, rects=None) -> list[dict]:
+    """表格行 → 条目，并带上高亮几何。
+
+    - bbox ：本行行带（不含跨行合并单元格）
+    - rects：本行行带 + 纵向覆盖到本行的合并单元格（如 ESD 符号格）
+    带上坐标是为了回显高亮时"直接画这个框"，而不是回页面搜关键词——
+    实测搜关键词会命中同名/同值的其他行（PROG 命中 I PROG、200 命中 1200/2000）。
+    """
     out = []
-    for r in rows[:limit]:
+    merged = _merge_condition_rows(rows)
+    if not boxes:
+        boxes = [None] * len(merged)
+    for i, (r, b) in enumerate(zip(merged, boxes)):
         cells = [c.strip() for c in r if c and c.strip()]
         if len(cells) < 2:
             continue
         nums = [c for c in cells if NUM.search(c)]
-        out.append({"cells": cells, "page": page,
-                    "numeric": bool(nums)})
+        item = {"cells": cells, "page": page, "numeric": bool(nums)}
+        if b:
+            item["bbox"] = [round(float(x), 1) for x in b]
+        if rects and i < len(rects) and rects[i]:
+            item["rects"] = [[round(float(x), 1) for x in rr] for rr in rects[i]]
+        out.append(item)
+    return out[:limit]
+
+
+def _page_lines(page) -> list:
+    """页面的文本行及其包围盒（用于给文本型条目定位高亮框）。"""
+    lines = []
+    try:
+        d = page.get_text("dict")
+    except Exception:
+        return lines
+    for block in d.get("blocks", []):
+        for ln in block.get("lines", []):
+            txt = "".join(s.get("text", "") for s in ln.get("spans", []))
+            if txt.strip():
+                lines.append((ln["bbox"], txt))
+    return lines
+
+
+def _match_rects(lines: list, text: str, max_lines: int = 6) -> list:
+    """把一句话在"行序列"里定位，返回覆盖到的每一行的矩形 [x0,y0,x1,y1]。
+
+    与 server 里跨行高亮同一套算法：句子常跨 2–3 行，单行 search 匹配不到。
+    """
+    target = squash(text)
+    if len(target) < 6 or not lines:
+        return []
+    joined = ""
+    spans = []
+    for i, (bbox, t) in enumerate(lines):
+        s = squash(t)
+        spans.append((len(joined), len(joined) + len(s), i, s))
+        joined += s
+    pos = joined.find(target[:24])
+    if pos < 0:
+        pos = joined.find(target[:12])
+    if pos < 0:
+        return []
+    end = min(len(joined), pos + len(target))
+    out = []
+    for start, stop, i, s in spans:
+        if stop <= pos:
+            continue
+        if start >= end:
+            break
+        x0, y0, x1, y1 = lines[i][0]
+        a = max(0, pos - start)
+        b = min(len(s), end - start)
+        if b <= a:
+            continue
+        w = (x1 - x0) / max(1, len(s))
+        out.append([round(x0 + a * w, 1), round(y0, 1), round(x0 + b * w, 1), round(y1, 1)])
+        if len(out) >= max_lines:
+            break
     return out
 
 
 def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
     doc = fitz.open(pdf_path)
     card = Card(code=code, pages=doc.page_count)
+    _line_cache: dict = {}
+
+    def _locate(page_no: int, text: str) -> list:
+        if page_no not in _line_cache:
+            _line_cache[page_no] = _page_lines(doc[page_no - 1])
+        return _match_rects(_line_cache[page_no], text)
 
     texts = []
     for i in range(doc.page_count):
@@ -217,7 +318,18 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
         kind = best_tbl.get("kind", "other")
         card.table_kind = kind
         card.confidence = round(float(best_tbl.get("score", 0.0)), 2)
-        items = _rows_to_items(best_tbl["rows"][1:] if len(best_tbl["rows"]) > 1 else best_tbl["rows"], best_page)
+        rows_all = best_tbl["rows"]
+        boxes_all = best_tbl.get("boxes") or []
+        rects_all = best_tbl.get("rects") or []
+        head = len(rows_all) > 1
+        box_aligned = len(boxes_all) == len(rows_all)
+        rects_aligned = len(rects_all) == len(rows_all)
+        items = _rows_to_items(
+            rows_all[1:] if head else rows_all,
+            best_page,
+            boxes=(boxes_all[1:] if head and box_aligned else boxes_all) if boxes_all else None,
+            rects=(rects_all[1:] if head and rects_aligned else rects_all) if rects_all else None,
+        )
         if kind == "pinout" or best_key == "pinout":
             card.pins = items
         elif best_key == "absolute_max":
@@ -230,7 +342,15 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
                 tabs = extract(doc[p - 1])
                 t = pick_spec_table(tabs) if tabs else None
                 if t and t.get("kind") == "spec":
-                    card.key_params = _rows_to_items(t["rows"][1:], p)
+                    tb = t.get("boxes") or []
+                    tr = t["rows"]
+                    trc = t.get("rects") or []
+                    card.key_params = _rows_to_items(
+                        tr[1:],
+                        p,
+                        boxes=(tb[1:] if len(tb) == len(tr) else [None] * len(tr[1:])) if tb else None,
+                        rects=(trc[1:] if len(trc) == len(tr) else None) if trc else None,
+                    )
                     break
 
     # 引脚表独立抽取：主表常被 spec 表占据，不能指望 pick_spec_table 顺带选中
@@ -240,7 +360,9 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
             continue
         for t in sorted(tabs, key=lambda t: -t.get("score", 0)):
             if t.get("kind") == "pinout" or _pin_density(t["rows"]) >= 0.5:
-                card.pins = _rows_to_items(t["rows"], p, limit=16)
+                card.pins = _rows_to_items(t["rows"], p, limit=16,
+                                           boxes=t.get("boxes") or None,
+                                           rects=t.get("rects") or None)
                 break
         if card.pins:
             break
@@ -265,7 +387,11 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
                 if key in seen_pins:
                     continue
                 seen_pins.add(key)
-                card.pins.append({"cells": [no, name, desc[:120]], "page": p, "numeric": bool(NUM.search(desc))})
+                item = {"cells": [no, name, desc[:120]], "page": p, "numeric": bool(NUM.search(desc))}
+                rects = _locate(p, s)
+                if rects:
+                    item["rects"] = rects
+                card.pins.append(item)
                 if len(card.pins) >= 16:
                     break
             if card.pins:
@@ -290,7 +416,11 @@ def build(code: str, pdf_path: str, max_scan: int = 200) -> Card:
                 if sig in seen_gotcha:
                     continue
                 seen_gotcha.add(sig)
-                card.gotchas.append({"text": s, "page": p})
+                g = {"text": s, "page": p}
+                rects = _locate(p, s)
+                if rects:
+                    g["rects"] = rects
+                card.gotchas.append(g)
                 if len(card.gotchas) >= 8:
                     break
             if len(card.gotchas) >= 8:
